@@ -15,6 +15,10 @@ experiments
     status            TEXT  "running" | "completed" | "interrupted"
     started_at        TEXT  UTC timestamp
     finished_at       TEXT  UTC timestamp; NULL while running
+    source            TEXT  "experiment" (run_grid_*.py) | "manual" (run_visual.py,
+                            evaluate.py, tests, demo)
+    experiment        TEXT  "hyperparameters" | "scaling" | "robustness"; NULL if manual
+    model             TEXT  PPO model file name; NULL for baselines
 
 episodes
     run_id            TEXT  FK → experiments.run_id
@@ -39,6 +43,17 @@ Usage
 
 An interrupted run (exception inside the context) is marked "interrupted"
 automatically so partial data is visible but excluded from aggregate queries.
+
+Migration
+---------
+Databases created before the source/experiment/model columns existed are
+migrated in place the first time the registry opens them. A full copy of the
+database is saved next to it first (experiments.pre-migration-<UTC>.db).
+No rows are deleted or modified other than filling the new columns, which are
+inferred from the stored hyperparameters JSON:
+  - {"experiment": "scaling" | "robustness", ...}  -> run_grid_scaling / robustness
+  - {"grid_combo": ..., ...}                        -> run_grid_hp ("hyperparameters")
+  - anything else (incl. model sidecars with "env_config") -> source = "manual"
 
 Grafana
 -------
@@ -66,7 +81,10 @@ CREATE TABLE IF NOT EXISTS experiments (
     hyperparameters   TEXT,
     status            TEXT NOT NULL DEFAULT 'running',
     started_at        TEXT NOT NULL,
-    finished_at       TEXT
+    finished_at       TEXT,
+    source            TEXT,
+    experiment        TEXT,
+    model             TEXT
 );
 
 CREATE TABLE IF NOT EXISTS episodes (
@@ -91,6 +109,31 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
 
+_NEW_COLUMNS = ("source", "experiment", "model")
+
+
+def _classify(hyperparameters: Optional[Dict[str, Any]]) -> Dict[str, Optional[str]]:
+    """
+    Infer (source, experiment, model) from the hyperparameters dict that the
+    run_grid_*.py scripts store. Model sidecars loaded by run_visual.py /
+    evaluate.py contain "env_config" and are always treated as manual runs,
+    even when the sidecar itself says which experiment trained the model.
+    """
+    hp = hyperparameters or {}
+    experiment: Optional[str] = None
+    if "env_config" not in hp:
+        if hp.get("experiment") in ("scaling", "robustness"):
+            experiment = hp["experiment"]
+        elif "grid_combo" in hp:
+            experiment = "hyperparameters"
+    model = hp.get("model") if isinstance(hp.get("model"), str) else None
+    return {
+        "source": "experiment" if experiment else "manual",
+        "experiment": experiment,
+        "model": model,
+    }
+
+
 class ExperimentRegistry:
     """
     Stores evaluation run metadata and per-episode metrics in SQLite.
@@ -108,7 +151,49 @@ class ExperimentRegistry:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_DDL)
         self._conn.commit()
+        self._migrate(path)
         self._active: Set[str] = set()
+
+    def _migrate(self, path: Path) -> None:
+        """Add source/experiment/model to old databases without losing data."""
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(experiments)")}
+        missing = [c for c in _NEW_COLUMNS if c not in cols]
+        needs_fill = missing or self._conn.execute(
+            "SELECT 1 FROM experiments WHERE source IS NULL LIMIT 1").fetchone()
+        if not needs_fill:
+            return
+
+        has_rows = self._conn.execute("SELECT 1 FROM experiments LIMIT 1").fetchone()
+        if has_rows:
+            backup = Path(path).with_name(
+                f"{Path(path).stem}.pre-migration-{_utcnow()}.db")
+            dest = sqlite3.connect(str(backup))
+            with dest:
+                self._conn.backup(dest)
+            dest.close()
+            print(f"[registry] Backup before migration: {backup}")
+
+        for col in missing:
+            self._conn.execute(f"ALTER TABLE experiments ADD COLUMN {col} TEXT")
+
+        rows = self._conn.execute(
+            "SELECT run_id, hyperparameters FROM experiments WHERE source IS NULL"
+        ).fetchall()
+        for run_id, hp_json in rows:
+            try:
+                hp = json.loads(hp_json) if hp_json else None
+            except (TypeError, ValueError):
+                hp = None
+            c = _classify(hp if isinstance(hp, dict) else None)
+            self._conn.execute(
+                "UPDATE experiments SET source = ?, experiment = ?, model = ? "
+                "WHERE run_id = ?",
+                (c["source"], c["experiment"], c["model"], run_id),
+            )
+        self._conn.commit()
+        if rows:
+            print(f"[registry] Classified {len(rows)} existing runs "
+                  "(source / experiment / model).")
 
     # ------------------------------------------------------------------
     # Context manager
@@ -136,6 +221,8 @@ class ExperimentRegistry:
         max_steps: int,
         task_arrival_rate: float,
         hyperparameters: Optional[Dict[str, Any]] = None,
+        source: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> str:
         """
         Register a new evaluation run and return its run_id.
@@ -156,6 +243,12 @@ class ExperimentRegistry:
             Poisson rate used to spawn tasks.
         hyperparameters : dict, optional
             PPO hyperparameters dict. Pass None for baseline agents.
+        source : str, optional
+            "experiment" or "manual". Inferred from hyperparameters when None
+            (see _classify); pass "manual" to force a run out of the
+            experiment results.
+        model : str, optional
+            Model file name to store; overrides the one in hyperparameters.
 
         Returns
         -------
@@ -164,18 +257,24 @@ class ExperimentRegistry:
         """
         ts = _utcnow()
         run_id = f"{agent}_seed{seed}_{ts}"
+        c = _classify(hyperparameters)
+        if source == "manual":
+            c["source"], c["experiment"] = "manual", None
+        if model:
+            c["model"] = model
         self._conn.execute(
             """
             INSERT INTO experiments
               (run_id, agent, seed, n_agvs, n_tasks_max, max_steps,
-               task_arrival_rate, hyperparameters, status, started_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
+               task_arrival_rate, hyperparameters, status, started_at,
+               source, experiment, model)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
             """,
             (
                 run_id, agent, seed, n_agvs, n_tasks_max, max_steps,
                 task_arrival_rate,
                 json.dumps(hyperparameters) if hyperparameters is not None else None,
-                ts,
+                ts, c["source"], c["experiment"], c["model"],
             ),
         )
         self._conn.commit()

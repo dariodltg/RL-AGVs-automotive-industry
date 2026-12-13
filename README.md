@@ -225,6 +225,52 @@ Each cell is rendered with a sprite matching its type. AGVs are drawn as tinted 
 
 ---
 
+## Demostración técnica (defensa del TFM)
+
+Guion de ~3:30 min. Todo se ejecuta desde la raíz del repositorio, en la rama `experiments-grid`.
+
+### Preparación (antes de la defensa, no en directo)
+
+```powershell
+cd "G:\Mi unidad\UNIR\TFM\RL-AGVs-automotive-industry"
+git checkout experiments-grid
+pip install -r requirements.txt
+python smoke_test.py          # debe terminar con "Smoke test PASSED"
+```
+
+1. **Arrancar CoppeliaSim** (EDU 4.x) con una escena vacía. La API ZeroMQ escucha en `localhost:23000`.
+2. **Construir la escena 3D** con el mismo número de AGVs que se va a usar en la demo (8):
+
+   ```powershell
+   python -m src.coppeliasim.scene_builder --n_agvs 8
+   ```
+
+   No pulses *Play* en CoppeliaSim: la física se deja detenida a propósito.
+3. **Arrancar Grafana** y abrir el dashboard *RL-AGVs Evaluation Dashboard* (`http://localhost:3000`).
+   Comprueba que el datasource SQLite (`frser-sqlite-datasource`, solo lectura) apunta al `experiments.db` de este repositorio.
+4. Deja abiertas y colocadas tres ventanas: terminal, CoppeliaSim y el navegador con Grafana.
+
+### Durante la demo
+
+| Paso | Qué se enseña | Comando |
+| ---- | ------------- | ------- |
+| 1 | **Lanzador**: agente, nº de AGVs, semilla, layout y modo de visualización | `python run_visual.py` (enseñar el menú y cerrarlo, o lanzar desde él) |
+| 2a | **A\* + greedy, 8 AGVs**, Pygame + CoppeliaSim sincronizados | `python run_visual.py --agent astar --n_agvs 8 --renderer both --episodes 1` |
+| 2b | **PPO, 8 AGVs**: los vehículos se concentran y se bloquean | `python run_visual.py --agent ppo --model models/grid_scaling/ppo_scaling_n8.zip --n_agvs 8 --renderer both --episodes 1` |
+| 3 | **Gemelo digital** en CoppeliaSim: misma flota, color = estado del AGV | (ya visible durante 2a y 2b) |
+| 4 | **Grafana**: recompensa, colisiones y utilización por agente | Refrescar el dashboard en el navegador |
+
+Controles de la ventana Pygame: `ESPACIO` pausa, `↑`/`↓` velocidad, `R` reinicia el episodio, `ESC`/`Q` sale.
+
+Notas:
+
+- `--n_agvs` debe coincidir con la escena construida en CoppeliaSim y con el modelo PPO cargado (`ppo_scaling_n8.zip` está entrenado para 8 AGVs).
+- Cada ejecución de evaluación se registra en `experiments.db`, así que lo que se ve en el paso 4 incluye las ejecuciones de la propia demo.
+- Si CoppeliaSim no responde, el lanzador avisa a los 5 s. En ese caso, repetir 2a/2b con `--renderer pygame` y seguir sin el 3D.
+- Plan B: tener grabado un vídeo de la demo completa y pasar a él sin detenerse si algo falla.
+
+---
+
 ## Using the environment
 
 ```python

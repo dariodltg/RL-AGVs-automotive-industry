@@ -14,6 +14,7 @@ training    Headless PPO training with a progress window.
             Output: models/<run_name>.zip  +  models/<run_name>.json sidecar.
 """
 
+import json
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -42,12 +43,25 @@ _LAUNCH_BG    = ( 30, 130,  55)
 _LAUNCH_HOVER = ( 40, 160,  70)
 
 _WIN_W = 600
-_WIN_H = 780
+_WIN_H = 900
 
 _MODELS_DIR      = Path(__file__).parent.parent.parent / "models"
 _LEFT_PAD        = 80
 _MODELS_PER_PAGE = 3
 _MAX_N_AGVS  = len(PlantMap.AGV_SPAWN_POSITIONS)
+
+
+def _experiment_models() -> List[tuple]:
+    """(path, button label) of the models used in the three experiments."""
+    m = _MODELS_DIR
+    return [
+        (m / "grid_hp" / "ppo_ent0.01_lr0.001_ns1024", "Exp 1 · best HP config · 4 AGVs"),
+        (m / "grid_scaling" / "ppo_scaling_n2.zip",    "Exp 2 · scaling · 2 AGVs"),
+        (m / "grid_scaling" / "ppo_scaling_n4.zip",    "Exp 2 · scaling · 4 AGVs"),
+        (m / "grid_scaling" / "ppo_scaling_n6.zip",    "Exp 2 · scaling · 6 AGVs"),
+        (m / "grid_scaling" / "ppo_scaling_n8.zip",    "Exp 2 · scaling · 8 AGVs"),
+        (m / "grid_robustness" / "ppo_robustness.zip", "Exp 3 · robustness · 4 AGVs"),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -151,9 +165,29 @@ class LaunchMenu:
 
     @staticmethod
     def _scan_models() -> List[Path]:
+        """Experiment models first (Exp 1-3), then any other models/*.zip."""
         if not _MODELS_DIR.exists():
             return []
-        return sorted(_MODELS_DIR.glob("*.zip"))
+        found = [p for p, _ in _experiment_models() if p.exists()]
+        found += [p for p in sorted(_MODELS_DIR.glob("*.zip")) if p not in found]
+        return found
+
+    @staticmethod
+    def _model_label(path: Path) -> str:
+        for p, label in _experiment_models():
+            if p == path:
+                return label
+        return f"PPO:  {path.name}"
+
+    @staticmethod
+    def _model_n_agvs(path: Path) -> Optional[int]:
+        """Read n_agvs from the model's JSON sidecar, if present."""
+        sidecar = Path(str(path).removesuffix(".zip") + ".json")
+        try:
+            with open(sidecar, encoding="utf-8") as f:
+                return int(json.load(f)["env_config"]["n_agvs"])
+        except (OSError, KeyError, ValueError, TypeError):
+            return None
 
     def _build_config(self) -> Dict[str, Any]:
         seed = max(0, self._int_or(self._seed_input, 42))
@@ -315,6 +349,11 @@ class LaunchMenu:
         if action.startswith("agent:ppo:"):
             self._agent = "ppo"
             self._model = Path(action.split("agent:ppo:", 1)[1])
+            n = self._model_n_agvs(self._model)
+            if n is not None:
+                # The observation/action spaces depend on the fleet size,
+                # so match the AGV count the model was trained with.
+                self._n_input = str(n)
         if action == "model_page:prev":
             self._model_page = max(0, self._model_page - 1)
         if action == "model_page:next":
@@ -688,7 +727,7 @@ class LaunchMenu:
 
             btn_w = _WIN_W - _LEFT_PAD * 2
             for model_path in page_models:
-                label = f"PPO:  {model_path.name}"
+                label = self._model_label(model_path)
                 rect  = pygame.Rect(_LEFT_PAD, y, btn_w, bh)
                 self._regions.append({"rect": rect, "action": f"agent:ppo:{model_path}"})
                 active = self._agent == "ppo" and self._model == model_path

@@ -455,6 +455,8 @@ def _run_evaluation_mode(args) -> None:
         max_steps=args.steps,
         task_arrival_rate=_LOAD_LEVELS.get("medium", 0.15),
         hyperparameters=_load_ppo_hyperparameters(args.model) if args.agent == "ppo" else None,
+        source="manual",   # demo / test runs never mix with experiment results
+        model=Path(args.model).name if args.agent == "ppo" and args.model else None,
     )
     print(f"Registry   : run_id={run_id}")
 
